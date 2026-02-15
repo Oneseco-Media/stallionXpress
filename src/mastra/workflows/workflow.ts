@@ -1,203 +1,387 @@
-// Use Inngest-compatible versions for this project
-// These are initialized with init(inngest) to work with the Inngest workflow engine
 import { createStep, createWorkflow } from "../inngest";
 import { z } from "zod";
 import { automationAgent } from "../agents/agent";
+import { getUncachableAgentMailClient } from "../tools/agentmailClient";
+import pg from "pg";
 
-/**
- * Mastra Workflow with Mocked Steps
- *
- * MASTRA WORKFLOW GUIDE:
- * - Workflows orchestrate multiple steps in sequence
- * - Each step has typed inputs/outputs for reliability
- * - Steps can use agents, tools, or custom logic (conditionals, loops, etc)
- */
+const { Pool } = pg;
 
-/**
- * CALLING TOOLS IN WORKFLOW STEPS:
- * When calling tool.execute() in a step, you must narrow the return type before accessing properties.
- * tool.execute() returns `ValidationError | OutputType`, so check for errors first:
- *
- *     const result = await myTool.execute(input, { mastra });
- *     if ('error' in result && result.error) throw new Error(result.message);
- *     return { data: result.someProperty }; // Now typed correctly
- *
- * Note: Don't use `error` as a field name in tool output schemas (reserved for ValidationError).
- * Note: Step chaining with .then() requires `as any` casts due to Inngest type inference (see below).
- */
+const emailDataSchema = z.object({
+  messageId: z.string(),
+  inboxId: z.string(),
+  threadId: z.string(),
+  from: z.string(),
+  to: z.array(z.string()),
+  subject: z.string(),
+  text: z.string(),
+  html: z.string(),
+  timestamp: z.string(),
+  hashtags: z.array(z.string()),
+});
 
-/**
- * Step 1: Process with Agent
- * This step demonstrates how to use an agent within a workflow
- */
-const processWithAgent = createStep({
-  id: "process-with-agent",
+const routingResultSchema = z.object({
+  messageId: z.string(),
+  subject: z.string(),
+  hashtags: z.array(z.string()),
+  actionTaken: z.string(),
+  details: z.string(),
+});
+
+const fetchNewEmails = createStep({
+  id: "fetch-new-emails",
   description:
-    "Processes the input message using an AI agent with optional analysis", // Must contain a clear, concise description of what the step does.
-
-  // Define what this step expects as input
-  inputSchema: z.object({
-    message: z.string().describe("Message to process"),
-    includeAnalysis: z
-      .boolean()
-      .optional()
-      .describe("Whether to include detailed analysis"),
-  }),
-
-  // Defines what this step will output. Must match the inputSchema of the next step.
+    "Fetches new unprocessed emails from the AgentMail inbox and returns them for processing",
+  inputSchema: z.object({}) as any,
   outputSchema: z.object({
-    agentResponse: z.string(),
-    processedData: z
-      .object({
-        original: z.string(),
-        processed: z.string(),
-        timestamp: z.string(),
-      })
-      .optional(),
+    emails: z.array(emailDataSchema),
+    totalFound: z.number(),
+    inboxId: z.string(),
   }),
+  execute: async ({ mastra }) => {
+    const logger = mastra?.getLogger();
+    logger?.info("📬 [Step: fetch-new-emails] Starting email fetch...");
 
-  // Step logic - mastra is available for logging and utilities
+    const client = await getUncachableAgentMailClient();
+
+    const inboxesResponse = await client.inboxes.list();
+    const inboxes = inboxesResponse.inboxes || [];
+
+    let inboxId: string;
+    if (inboxes.length === 0) {
+      logger?.info(
+        "📬 [Step: fetch-new-emails] No inboxes found, creating one...",
+      );
+      const newInbox = await client.inboxes.create({});
+      inboxId = newInbox.inboxId;
+    } else {
+      inboxId = inboxes[0].inboxId;
+    }
+
+    logger?.info("📬 [Step: fetch-new-emails] Using inbox:", { inboxId });
+
+    const messagesResponse = await client.inboxes.messages.list(inboxId);
+    const allMessages = messagesResponse.messages || [];
+
+    logger?.info("📬 [Step: fetch-new-emails] Messages found:", {
+      count: allMessages.length,
+    });
+
+    let processedIds: Set<string> = new Set();
+    const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    try {
+      const result = await pool.query(
+        "SELECT message_id FROM email_routing_logs"
+      );
+      processedIds = new Set(result.rows.map((r: any) => r.message_id));
+      logger?.info("📬 [Step: fetch-new-emails] Already processed messages:", {
+        count: processedIds.size,
+      });
+    } catch (err) {
+      logger?.info("📬 [Step: fetch-new-emails] Could not check processed IDs, processing all");
+    } finally {
+      await pool.end();
+    }
+
+    const unprocessedMessages = allMessages.filter((msg: any) => {
+      const id = msg.messageId || msg.message_id || "";
+      return id && !processedIds.has(id);
+    });
+
+    logger?.info("📬 [Step: fetch-new-emails] New unprocessed messages:", {
+      count: unprocessedMessages.length,
+    });
+
+    const emails = unprocessedMessages.slice(0, 20).map((msg: any) => {
+      const subject = msg.subject || "(no subject)";
+      const hashtagRegex = /#\w+/g;
+      const hashtags = (subject.match(hashtagRegex) || []).map((h: string) =>
+        h.toLowerCase(),
+      );
+
+      return {
+        messageId: msg.messageId || msg.message_id || "",
+        inboxId: msg.inboxId || msg.inbox_id || inboxId,
+        threadId: msg.threadId || msg.thread_id || "",
+        from:
+          typeof msg.from === "string"
+            ? msg.from
+            : msg.from?.address || String(msg.from || ""),
+        to: Array.isArray(msg.to)
+          ? msg.to.map((t: any) => (typeof t === "string" ? t : t?.address || ""))
+          : [],
+        subject,
+        text: msg.text || "",
+        html: msg.html || "",
+        timestamp: msg.timestamp || msg.createdAt || new Date().toISOString(),
+        hashtags,
+      };
+    });
+
+    logger?.info("✅ [Step: fetch-new-emails] Emails prepared for routing:", {
+      count: emails.length,
+    });
+
+    return {
+      emails,
+      totalFound: emails.length,
+      inboxId,
+    };
+  },
+});
+
+const parseSubjectLineForHashtags = createStep({
+  id: "parse-subject-line-for-hashtags",
+  description:
+    "Extracts hashtags from the email subject lines and categorizes emails for routing",
+  inputSchema: z.object({
+    emails: z.array(emailDataSchema),
+    totalFound: z.number(),
+    inboxId: z.string(),
+  }),
+  outputSchema: z.object({
+    supportEmails: z.array(emailDataSchema),
+    salesEmails: z.array(emailDataSchema),
+    projectxEmails: z.array(emailDataSchema),
+    taskEmails: z.array(emailDataSchema),
+    noHashtagEmails: z.array(emailDataSchema),
+    summary: z.string(),
+  }),
   execute: async ({ inputData, mastra }) => {
     const logger = mastra?.getLogger();
-    logger?.info("🚀 [Step 1] Processing with agent...");
-
-    // Construct a prompt for the agent
-    const prompt = `
-      Please process the following message using the example tool:
-      "${inputData.message}"
-
-      ${inputData.includeAnalysis ? "Also provide a brief analysis of the results." : ""}
-    `;
-
-    // Call the agent using generate or stream
-    const response = await automationAgent.generate(
-      [{ role: "user", content: prompt }],
-      // We can add other properties, for instance the thread id keeps track of the message history.  Check Mastra docs for more information.
+    logger?.info(
+      "🔍 [Step: parse-subject-line-for-hashtags] Parsing hashtags from emails...",
+      { totalEmails: inputData.emails.length },
     );
 
-    logger?.info("✅ [Step 1] Agent processing complete");
+    const supportEmails: z.infer<typeof emailDataSchema>[] = [];
+    const salesEmails: z.infer<typeof emailDataSchema>[] = [];
+    const projectxEmails: z.infer<typeof emailDataSchema>[] = [];
+    const taskEmails: z.infer<typeof emailDataSchema>[] = [];
+    const noHashtagEmails: z.infer<typeof emailDataSchema>[] = [];
 
-    // In a real workflow, you might:
-    // - Parse structured data from the response
-    // - Extract specific information
-    // - Handle errors gracefully
+    for (const email of inputData.emails) {
+      const hashtags = email.hashtags;
+      logger?.info(
+        "🔍 [Step: parse-subject-line-for-hashtags] Processing email:",
+        { subject: email.subject, hashtags },
+      );
+
+      let categorized = false;
+
+      if (hashtags.includes("#support")) {
+        supportEmails.push(email);
+        categorized = true;
+      }
+      if (hashtags.includes("#sales")) {
+        salesEmails.push(email);
+        categorized = true;
+      }
+      if (hashtags.includes("#projectx")) {
+        projectxEmails.push(email);
+        categorized = true;
+      }
+      if (hashtags.includes("#task")) {
+        taskEmails.push(email);
+        categorized = true;
+      }
+
+      if (!categorized) {
+        noHashtagEmails.push(email);
+      }
+    }
+
+    const summary = `Parsed ${inputData.emails.length} emails: ${supportEmails.length} support, ${salesEmails.length} sales, ${projectxEmails.length} projectx, ${taskEmails.length} task, ${noHashtagEmails.length} no hashtag`;
+
+    logger?.info(
+      "✅ [Step: parse-subject-line-for-hashtags] Categorization complete:",
+      { summary },
+    );
 
     return {
-      agentResponse: response.text,
-      processedData: {
-        original: inputData.message,
-        processed: inputData.message.toUpperCase(), // Simple mock processing
-        timestamp: new Date().toISOString(),
-      },
+      supportEmails,
+      salesEmails,
+      projectxEmails,
+      taskEmails,
+      noHashtagEmails,
+      summary,
     };
   },
 });
 
-/**
- * Step 2: Output Results
- * This step demonstrates how to handle and output results
- */
-const outputResults = createStep({
-  id: "output-results",
+const routeEmails = createStep({
+  id: "route-emails",
   description:
-    "Formats the agent's response and puts it in the form of a summary.", // Must contain a clear, concise description of what the step does.
-
-  // This step receives the output from the previous step
+    "Routes all categorized emails using the AI agent to forward via Gmail, send auto-replies, and log actions",
   inputSchema: z.object({
-    agentResponse: z.string(),
-    processedData: z
-      .object({
-        original: z.string(),
-        processed: z.string(),
-        timestamp: z.string(),
-      })
-      .optional(),
-  }),
-
-  // Final output schema - this is what the workflow returns
-  outputSchema: z.object({
+    supportEmails: z.array(emailDataSchema),
+    salesEmails: z.array(emailDataSchema),
+    projectxEmails: z.array(emailDataSchema),
+    taskEmails: z.array(emailDataSchema),
+    noHashtagEmails: z.array(emailDataSchema),
     summary: z.string(),
-    formattedOutput: z.string(),
-    success: z.boolean(),
   }),
-
+  outputSchema: z.object({
+    results: z.array(routingResultSchema),
+    totalProcessed: z.number(),
+    routingSummary: z.string(),
+  }),
   execute: async ({ inputData, mastra }) => {
     const logger = mastra?.getLogger();
-    logger?.info("📤 [Step 2] Outputting results...");
+    logger?.info("🚀 [Step: route-emails] Starting email routing...", {
+      summary: inputData.summary,
+    });
 
-    /**
-     * In a real workflow, this step might:
-     * - Send data to an API
-     * - Write to a database
-     * - Send an email
-     * - Update a UI
-     * - Trigger webhooks
-     * - Store in a file system
-     */
+    const results: z.infer<typeof routingResultSchema>[] = [];
 
-    // For this example, we'll format and log the output
-    const formattedOutput = `
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-📊 WORKFLOW RESULTS
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    const supportEmail =
+      process.env.SUPPORT_EMAIL || "support@example.com";
+    const salesEmail =
+      process.env.SALES_EMAIL || "sales@example.com";
+    const projectxEmail =
+      process.env.PROJECTX_EMAIL || "projectx@example.com";
 
-🤖 Agent Response:
-${inputData.agentResponse}
+    const allCategorized = [
+      ...inputData.supportEmails.map((e) => ({
+        email: e,
+        category: "support",
+        targetEmail: supportEmail,
+      })),
+      ...inputData.salesEmails.map((e) => ({
+        email: e,
+        category: "sales",
+        targetEmail: salesEmail,
+      })),
+      ...inputData.projectxEmails.map((e) => ({
+        email: e,
+        category: "projectx",
+        targetEmail: projectxEmail,
+      })),
+      ...inputData.taskEmails.map((e) => ({
+        email: e,
+        category: "task",
+        targetEmail: "",
+      })),
+      ...inputData.noHashtagEmails.map((e) => ({
+        email: e,
+        category: "no_hashtag",
+        targetEmail: "",
+      })),
+    ];
 
-📝 Processed Data:
+    if (allCategorized.length === 0) {
+      logger?.info(
+        "📭 [Step: route-emails] No emails to process. Inbox is empty.",
+      );
+      return {
+        results: [],
+        totalProcessed: 0,
+        routingSummary: "No emails found to process.",
+      };
+    }
+
+    for (const item of allCategorized) {
+      const { email, category, targetEmail } = item;
+
+      logger?.info("🔄 [Step: route-emails] Routing email:", {
+        subject: email.subject,
+        category,
+        targetEmail,
+      });
+
+      const prompt = `Process this email and take the appropriate routing action.
+
+Email Details:
+- Message ID: ${email.messageId}
+- Inbox ID: ${email.inboxId}
+- From: ${email.from}
+- Subject: ${email.subject}
+- Body: ${email.text || "(empty body)"}
+- Hashtags found: ${email.hashtags.join(", ") || "none"}
+- Category: ${category}
+${targetEmail ? `- Forward to: ${targetEmail}` : ""}
+
+Actions to take based on category "${category}":
 ${
-  inputData.processedData
-    ? `
-  • Original: ${inputData.processedData.original}
-  • Processed: ${inputData.processedData.processed}
-  • Timestamp: ${inputData.processedData.timestamp}
-`
-    : "No processed data available"
+  category === "support"
+    ? `1. Forward the email to ${targetEmail} using the forward-email-gmail tool with to="${targetEmail}", subject="${email.subject}", body="${email.text}", originalFrom="${email.from}"
+2. Send an auto-reply using reply-email-agentmail tool with inboxId="${email.inboxId}", messageId="${email.messageId}", replyText="Thank you for contacting support. Your message has been routed to our support team and we'll get back to you shortly."
+3. Log the action using log-email-routing tool with messageId="${email.messageId}", inboxId="${email.inboxId}", fromAddress="${email.from}", subject="${email.subject}", hashtags=${JSON.stringify(email.hashtags)}, actionTaken="forwarded_to_support", actionDetails="Forwarded to ${targetEmail}"`
+    : category === "sales"
+      ? `1. Forward the email to ${targetEmail} using the forward-email-gmail tool with to="${targetEmail}", subject="${email.subject}", body="${email.text}", originalFrom="${email.from}"
+2. Send an auto-reply using reply-email-agentmail tool with inboxId="${email.inboxId}", messageId="${email.messageId}", replyText="Thank you for your sales inquiry. Our sales team has been notified and will reach out to you soon."
+3. Log the action using log-email-routing tool with messageId="${email.messageId}", inboxId="${email.inboxId}", fromAddress="${email.from}", subject="${email.subject}", hashtags=${JSON.stringify(email.hashtags)}, actionTaken="forwarded_to_sales", actionDetails="Forwarded to ${targetEmail}"`
+      : category === "projectx"
+        ? `1. Forward the email to ${targetEmail} using the forward-email-gmail tool with to="${targetEmail}", subject="${email.subject}", body="${email.text}", originalFrom="${email.from}"
+2. Send an auto-reply using reply-email-agentmail tool with inboxId="${email.inboxId}", messageId="${email.messageId}", replyText="Your message has been forwarded to the Project X team for review and collaboration."
+3. Log the action using log-email-routing tool with messageId="${email.messageId}", inboxId="${email.inboxId}", fromAddress="${email.from}", subject="${email.subject}", hashtags=${JSON.stringify(email.hashtags)}, actionTaken="forwarded_to_projectx", actionDetails="Forwarded to ${targetEmail}"`
+        : category === "task"
+          ? `1. Send an auto-reply using reply-email-agentmail tool with inboxId="${email.inboxId}", messageId="${email.messageId}", replyText="A follow-up task has been created for your request. We'll track this and ensure timely completion."
+2. Log the action using log-email-routing tool with messageId="${email.messageId}", inboxId="${email.inboxId}", fromAddress="${email.from}", subject="${email.subject}", hashtags=${JSON.stringify(email.hashtags)}, actionTaken="task_created", actionDetails="Follow-up task created"`
+          : `1. Log the action using log-email-routing tool with messageId="${email.messageId}", inboxId="${email.inboxId}", fromAddress="${email.from}", subject="${email.subject}", hashtags=${JSON.stringify(email.hashtags)}, actionTaken="archived_no_hashtag", actionDetails="No relevant hashtag found, email archived"`
 }
-`;
 
-    // Log the output using Mastra logger
-    logger?.info(formattedOutput);
-    logger?.info("✅ [Step 2] Results formatted and logged");
+Execute ALL the actions listed above using the tools. Do not skip any step.`;
+
+      try {
+        const response = await automationAgent.generate(
+          [{ role: "user", content: prompt }],
+          { maxSteps: 5 },
+        );
+
+        logger?.info("✅ [Step: route-emails] Email routed:", {
+          subject: email.subject,
+          category,
+          response: response.text?.substring(0, 200),
+        });
+
+        results.push({
+          messageId: email.messageId,
+          subject: email.subject,
+          hashtags: email.hashtags,
+          actionTaken: category,
+          details: response.text || "Routing completed",
+        });
+      } catch (err: any) {
+        logger?.error("❌ [Step: route-emails] Error routing email:", {
+          subject: email.subject,
+          category,
+          errorMessage: err?.message || String(err),
+        });
+
+        results.push({
+          messageId: email.messageId,
+          subject: email.subject,
+          hashtags: email.hashtags,
+          actionTaken: `error_${category}`,
+          details: `Error: ${err?.message || String(err)}`,
+        });
+      }
+    }
+
+    const routingSummary = `Processed ${results.length} emails: ${results.filter((r) => !r.actionTaken.startsWith("error")).length} successful, ${results.filter((r) => r.actionTaken.startsWith("error")).length} errors`;
+
+    logger?.info("✅ [Step: route-emails] All routing complete:", {
+      routingSummary,
+    });
 
     return {
-      summary: `Successfully processed message with ${inputData.processedData?.original.length || 0} characters`,
-      formattedOutput,
-      success: true,
+      results,
+      totalProcessed: results.length,
+      routingSummary,
     };
   },
 });
 
-/**
- * MASTRA STEPS:
- * Remember:  There are many ways of structing a workflow, including boolean operations (conditionals, etc), looping, etc.
- * Please read the Mastra docs as instructed for more information if you need to setup a complex workflow. Mastra comes with many powerful primitives to help you build workflows.
- * We critically chain our steps in order to accomplish the user's desired automation.
- */
-
-/**
- * Create the workflow by chaining steps
- */
 export const automationWorkflow = createWorkflow({
-  id: "automation-workflow",
-
-  // Define the initial input schema for the entire workflow
-  inputSchema: z.object({
-    message: z.string().describe("Message to process through the workflow"),
-    includeAnalysis: z
-      .boolean()
-      .optional()
-      .describe("Whether to include detailed analysis"),
-  }) as any, // TS workaround: Inngest type system incompatibility with Zod schemas
-
-  // Define the final output schema (should match the last step's output)
+  id: "email-routing-workflow",
+  inputSchema: z.object({}) as any,
   outputSchema: z.object({
-    summary: z.string(),
-    formattedOutput: z.string(),
-    success: z.boolean(),
+    results: z.array(routingResultSchema),
+    totalProcessed: z.number(),
+    routingSummary: z.string(),
   }),
 })
-  // Chain your steps in order
-  .then(processWithAgent as any) // TS workaround: type inference issues with Inngest step chaining
-  .then(outputResults as any)
+  .then(fetchNewEmails as any)
+  .then(parseSubjectLineForHashtags as any)
+  .then(routeEmails as any)
   .commit();
